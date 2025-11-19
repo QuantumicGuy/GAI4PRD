@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""
+BVandSPIN - Gaussian log文件自旋密度和埋藏体积分析工具
+作者: hkang@sjtu.edu.cn
+版本: 初代测试版本
+
+功能: 从Gaussian log文件中提取自旋密度信息，计算埋藏体积，并输出为CSV格式
+"""
+
+import os
+import re
+import sys
+import argparse
+import csv
+import glob
+import numpy as np
+import subprocess
+import tempfile
+from morfeus import BuriedVolume
+from tqdm import tqdm
+
+
+def parse_arguments():
+    """解析命令行参数"""
+    parser = argparse.ArgumentParser(
+        description="BVandSPIN - Gaussian log文件自旋密度和埋藏体积分析工具",
+        epilog="示例:\n  BVandSPIN *.log --csv results\n  BVandSPIN 1.log 2.log 3.log --csv output",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    
+    parser.add_argument(
+        'log_files',
+        nargs='+',
+        help='要处理的Gaussian log文件(支持通配符如*.log)'
+    )
+    
+    parser.add_argument(
+        '--csv', '-c',
+        dest='output_csv',
+        default='spin_density_analysis',
+        help='输出CSV文件名(不需要扩展名，默认: spin_density_analysis)'
+    )
+    
+    parser.add_argument(
+        '--max-bv-calc', '-m',
+        type=int,
+        dest='max_bv_calc',
+        help='限制每个文件计算的埋藏体积原子数量(用于测试)'
+    )
+    
+    parser.add_argument(
+        '--version', '-v',
+        action='version',
+        version='BVandSPIN 初代测试版本 - hkang@sjtu.edu.cn'
+    )
+    
+    return parser.parse_args()
+
+
+def get_last_mulliken_spin_densities(log_file_path):
+    """提取log文件中最后一次出现的Mulliken自旋密度信息（只保留非氢原子）"""
+    try:
+        with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        
+        # 使用正则表达式找到所有Mulliken charges and spin densities部分
+        pattern = r'Mulliken charges and spin densities:\s*(.*?)(?=\n\n|\n [A-Z]|\Z)'
+        matches = re.findall(pattern, content, re.DOTALL)
+        
+        if not matches:
+            print(f"  未找到Mulliken charges and spin densities部分")
+            return None
+        
+        # 取最后一个匹配项
+        last_match = matches[-1]
+        lines = last_match.strip().split('\n')
+        
+        spin_densities = []
+        atom_labels = []
+        
+        for line in lines:
+            # 匹配原子编号、元素符号和自旋密度
+            match = re.match(r'\s*(\d+)\s+([A-Za-z]+)\s+([-\d.]+)\s+([-\d.]+)', line)
+            if match:
+                atom_num = int(match.group(1))
+                element = match.group(2)
+                spin_density = float(match.group(4))
+                
+                # 只保留非氢原子
+                if element.upper() != 'H':
+                    spin_densities.append(spin_density)
+                    atom_labels.append(f"{atom_num} {element}")
+        
+        print(f"  找到 {len(spin_densities)} 个非氢原子的自旋密度")
+        return atom_labels, spin_densities
+        
+    except Exception as e:
+        print(f"  提取自旋密度时出错: {e}")
+        return None
+
+
+def log_to_xyz(log_file_path):
+    """从Gaussian log文件中提取最后的坐标信息并转换为XYZ格式"""
+    try:
+        with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        
+        # 查找标准取向的坐标
+        standard_orientation_pattern = r'Standard orientation:\s*\n\s*-+\n\s*Center\s+Atomic\s+Atomic\s+Coordinates.*?\n\s*-+\n(.*?)\n\s*-+'
+        matches = re.findall(standard_orientation_pattern, content, re.DOTALL)
+        
+        if not matches:
+            # 尝试简化模式
+            simple_pattern = r'Standard orientation:\s*\n\s*-+\n(.*?)\n\s*-+'
+            matches = re.findall(simple_pattern, content, re.DOTALL)
+        
+        if not matches:
+            # 尝试输入取向
+            input_orientation_pattern = r'Input orientation:\s*\n\s*-+\n\s*Center\s+Atomic\s+Atomic\s+Coordinates.*?\n\s*-+\n(.*?)\n\s*-+'
+            matches = re.findall(input_orientation_pattern, content, re.DOTALL)
+        
+        if not matches:
+            print("  所有坐标查找模式都失败")
+            return None
+        
+        last_match = matches[-1]
+        
+        # 按行分割并过滤
+        lines = last_match.strip().split('\n')
+        coord_lines = [line for line in lines if line.strip()]
+        
+        # 原子符号映射
+        element_map = {
+            '1': 'H', '2': 'He', '3': 'Li', '4': 'Be', '5': 'B', '6': 'C', '7': 'N',
+            '8': 'O', '9': 'F', '10': 'Ne', '11': 'Na', '12': 'Mg', '13': 'Al',
+            '14': 'Si', '15': 'P', '16': 'S', '17': 'Cl', '18': 'Ar', '35': 'Br'
+        }
+        
+        coordinates = []
+        elements = []
+        atom_numbers = []
+        
+        for line in coord_lines:
+            # 匹配坐标行格式
+            match = re.match(r'\s*(\d+)\s+(\d+)\s+\d+\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)', line)
+            if match:
+                atom_num = int(match.group(1))
+                atomic_number = match.group(2)
+                x, y, z = map(float, match.group(3, 4, 5))
+                
+                element = element_map.get(atomic_number, 'X')
+                elements.append(element)
+                coordinates.append((x, y, z))
+                atom_numbers.append(atom_num)
+        
+        if not elements:
+            print("  无法解析任何坐标")
+            return None
+        
+        # 创建XYZ格式字符串
+        xyz_content = f"{len(elements)}\n\n"
+        for element, coord in zip(elements, coordinates):
+            xyz_content += f"{element} {coord[0]:.6f} {coord[1]:.6f} {coord[2]:.6f}\n"
+        
+        print(f"  成功提取 {len(elements)} 个原子的坐标")
+        return xyz_content
+        
+    except Exception as e:
+        print(f"  提取坐标时出错: {e}")
+        return None
+
+
+def xyz_to_smiles(xyz_content):
+    """将XYZ坐标转换为SMILES字符串"""
+    try:
+        # 创建临时文件
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.xyz', delete=False) as tmp:
+            tmp.write(xyz_content)
+            tmp_path = tmp.name
+        
+        # 使用obabel转换
+        result = subprocess.run([
+            'obabel', tmp_path, '-osmiles', '--gen3D'
+        ], capture_output=True, text=True, timeout=30)
+        
+        # 清理临时文件
+        os.unlink(tmp_path)
+        
+        if result.returncode == 0 and result.stdout.strip():
+            smiles = result.stdout.strip().split('\t')[0]
+            return smiles
+        else:
+            return None
+            
+    except Exception:
+        return None
+
+
+def calculate_buried_volume(xyz_content, heavy_atom_indices):
+    """计算每个非氢原子的埋藏体积"""
+    try:
+        # 解析XYZ内容
+        lines = xyz_content.strip().split('\n')
+        num_atoms = int(lines[0])
+        elements = []
+        coords = []
+        
+        for line in lines[2:2+num_atoms]:
+            parts = line.split()
+            if len(parts) >= 4:
+                elements.append(parts[0])
+                coords.append([float(x) for x in parts[1:4]])
+        
+        coords = np.array(coords)
+        buried_volumes = []
+        
+        for atom_idx in heavy_atom_indices:
+            if atom_idx < len(elements):
+                try:
+                    bv = BuriedVolume(elements, coords, atom_idx + 1)
+                    fraction_buried_volume = bv.fraction_buried_volume
+                    buried_volume_value = fraction_buried_volume * 100
+                    buried_volumes.append(buried_volume_value)
+                except Exception:
+                    buried_volumes.append(0.0)
+            else:
+                buried_volumes.append(0.0)
+        
+        return buried_volumes
+        
+    except Exception:
+        return [0.0] * len(heavy_atom_indices)
+
+
+def calculate_rss(buried_volume, percentage):
+    """计算RSS值: RSS = Buried_Volume + 50 * (1 - Percentage)"""
+    try:
+        rss = buried_volume + 50 * (1 - percentage)
+        return rss
+    except Exception:
+        return 0.0
+
+
+def process_single_gaussian_log(log_file_path, max_bv_calc=None):
+    """处理单个Gaussian log文件"""
+    try:
+        filename = os.path.basename(log_file_path)
+        print(f"处理文件: {filename}")
+        
+        # 1. 提取自旋密度信息
+        result = get_last_mulliken_spin_densities(log_file_path)
+        if not result:
+            print(f"  ✗ 未找到自旋密度信息")
+            return None
+        
+        atom_labels, spin_densities = result
+        
+        if not spin_densities:
+            print(f"  ✗ 无非氢原子自旋密度信息")
+            return None
+        
+        # 2. 提取坐标并转换为SMILES
+        xyz_content = log_to_xyz(log_file_path)
+        if not xyz_content:
+            print(f"  ✗ 无法提取坐标信息")
+            return None
+        
+        smiles = xyz_to_smiles(xyz_content)
+        if not smiles:
+            smiles = "N/A"
+        
+        # 3. 计算统计信息
+        abs_spin_densities = [abs(sd) for sd in spin_densities]
+        total_abs_spin = sum(abs_spin_densities)
+        
+        if total_abs_spin == 0:
+            percentages = [0.0] * len(spin_densities)
+        else:
+            percentages = [abs_sd / total_abs_spin for abs_sd in abs_spin_densities]
+        
+        # 4. 计算埋藏体积
+        heavy_atom_indices = []
+        for label in atom_labels:
+            try:
+                atom_num = int(label.split()[0]) - 1
+                heavy_atom_indices.append(atom_num)
+            except:
+                continue
+        
+        if max_bv_calc and len(heavy_atom_indices) > max_bv_calc:
+            heavy_atom_indices = heavy_atom_indices[:max_bv_calc]
+            atom_labels = atom_labels[:max_bv_calc]
+            spin_densities = spin_densities[:max_bv_calc]
+            abs_spin_densities = abs_spin_densities[:max_bv_calc]
+            percentages = percentages[:max_bv_calc]
+        
+        buried_volumes = calculate_buried_volume(xyz_content, heavy_atom_indices)
+        
+        # 5. 准备每个原子的数据
+        atom_data = []
+        for i, (label, spin_density, abs_sd, percentage, bv) in enumerate(
+            zip(atom_labels, spin_densities, abs_spin_densities, percentages, buried_volumes)):
+            
+            atom_parts = label.split()
+            atom_num = atom_parts[0]
+            element = atom_parts[1]
+            
+            atom_data.append({
+                'atom_number': atom_num,
+                'element': element,
+                'spin_density': spin_density,
+                'abs_spin_density': abs_sd,
+                'percentage': percentage,
+                'buried_volume': bv
+            })
+        
+        # 6. 按自旋密度绝对值排序（最大自旋密度的原子排第一）
+        atom_data.sort(key=lambda x: x['abs_spin_density'], reverse=True)
+        
+        # 7. 为每个原子创建单独的行，并为最大自旋密度的原子计算RSS
+        filename_base = filename.replace('.log', '')
+        results = []
+        
+        for i, atom_info in enumerate(atom_data):
+            # 只为第一个原子（最大自旋密度）计算RSS
+            if i == 0:
+                rss_value = calculate_rss(atom_info['buried_volume'], atom_info['percentage'])
+                rss_str = f"{rss_value:.6f}"
+            else:
+                rss_str = ""
+            
+            result_row = {
+                'Filename': filename_base,
+                'SMILES': smiles,
+                'Atom_Number': atom_info['atom_number'],
+                'Element': atom_info['element'],
+                'Spin_Density': f"{atom_info['spin_density']:.6f}",
+                'Abs_Spin_Density': f"{atom_info['abs_spin_density']:.6f}",
+                'Percentage': f"{atom_info['percentage']:.6f}",
+                'Buried_Volume': f"{atom_info['buried_volume']:.6f}",
+                'RSS': rss_str  # 只有最大自旋密度的原子有RSS值
+            }
+            results.append(result_row)
+        
+        print(f"  ✓ 成功处理，生成 {len(results)} 个原子行")
+        print(f"  ✓ 最大自旋密度原子 RSS = {results[0]['RSS']}")
+        return results
+        
+    except Exception as e:
+        print(f"  ✗ 处理文件时出错: {e}")
+        return None
+
+
+def expand_file_patterns(file_patterns):
+    """扩展文件通配符模式"""
+    expanded_files = []
+    for pattern in file_patterns:
+        if '*' in pattern or '?' in pattern:
+            matched_files = glob.glob(pattern)
+            expanded_files.extend(matched_files)
+        else:
+            expanded_files.append(pattern)
+    
+    # 去重并过滤存在的文件
+    unique_files = list(set(expanded_files))
+    existing_files = [f for f in unique_files if os.path.exists(f)]
+    
+    return existing_files
+
+
+def save_to_csv(results, output_csv, write_header=True):
+    """将结果保存到CSV文件"""
+    if not results:
+        return
+    
+    fieldnames = ['Filename', 'SMILES', 'Atom_Number', 'Element', 
+                  'Spin_Density', 'Abs_Spin_Density', 'Percentage', 
+                  'Buried_Volume', 'RSS']
+    
+    mode = 'w' if write_header else 'a'
+    with open(output_csv, mode, newline='', encoding='utf-8') as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        for result in results:
+            writer.writerow(result)
+
+
+def main():
+    """主函数"""
+    args = parse_arguments()
+    
+    # 扩展文件模式
+    log_files = expand_file_patterns(args.log_files)
+    
+    if not log_files:
+        print("错误: 未找到任何log文件")
+        sys.exit(1)
+    
+    # 确保输出文件名有.csv扩展名
+    output_csv = args.output_csv
+    if not output_csv.endswith('.csv'):
+        output_csv += '.csv'
+    
+    print("=" * 60)
+    print("BVandSPIN - Gaussian log文件分析工具")
+    print(f"作者: hkang@sjtu.edu.cn")
+    print(f"版本: 初代测试版本")
+    print("=" * 60)
+    print(f"输入文件: {len(log_files)} 个log文件")
+    print(f"输出文件: {output_csv}")
+    if args.max_bv_calc:
+        print(f"埋藏体积计算限制: 每个文件 {args.max_bv_calc} 个原子")
+    print("=" * 60)
+    
+    # 检查输出文件是否存在
+    if os.path.exists(output_csv):
+        backup_name = f"{output_csv}.backup"
+        os.rename(output_csv, backup_name)
+        print(f"已备份原有文件为: {backup_name}")
+    
+    all_results = []
+    successful_count = 0
+    
+    # 使用tqdm进度条处理每个文件
+    print(f"\n开始处理文件...")
+    for i, log_file in enumerate(tqdm(log_files, desc="处理进度", unit="file"), 1):
+        filename = os.path.basename(log_file)
+        tqdm.write(f"[{i}/{len(log_files)}] 处理: {filename}")
+        
+        results = process_single_gaussian_log(log_file, args.max_bv_calc)
+        
+        if results:
+            all_results.extend(results)
+            successful_count += 1
+            
+            # 实时保存到CSV
+            save_to_csv(results, output_csv, i == 1)
+            tqdm.write(f"  ✓ 已保存 {len(results)} 行数据")
+        else:
+            tqdm.write(f"  ✗ 处理失败")
+    
+    # 最终统计
+    print("\n" + "=" * 60)
+    print("处理完成!")
+    print(f"成功处理文件: {successful_count}/{len(log_files)}")
+    print(f"总原子数据行: {len(all_results)}")
+    print(f"输出文件: {output_csv}")
+    
+    if all_results:
+        # 显示统计信息
+        import pandas as pd
+        df = pd.DataFrame(all_results)
+        
+        print(f"\n数据统计:")
+        print(f"包含分子数: {df['Filename'].nunique()}")
+        print(f"总原子数: {len(df)}")
+        
+        # 统计有RSS值的行数（每个分子一个）
+        rss_count = df[df['RSS'] != ''].shape[0]
+        print(f"有RSS值的原子数: {rss_count}")
+        
+        # 显示RSS统计
+        rss_data = df[df['RSS'] != '']['RSS'].astype(float)
+        if not rss_data.empty:
+            print(f"\nRSS值统计:")
+            print(f"  最小值: {rss_data.min():.2f}")
+            print(f"  最大值: {rss_data.max():.2f}")
+            print(f"  平均值: {rss_data.mean():.2f}")
+        
+        # 验证Percentages
+        print(f"\nPercentages验证:")
+        for filename in df['Filename'].unique()[:3]:  # 显示前3个分子
+            mol_data = df[df['Filename'] == filename]
+            total_percentage = mol_data['Percentage'].astype(float).sum()
+            status = "✓" if abs(total_percentage - 1.0) < 0.01 else "⚠"
+            print(f"  {filename}: {total_percentage:.6f} {status}")
+        
+        print(f"\n前3行数据示例:")
+        print(df.head(3).to_string(index=False))
+    
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()

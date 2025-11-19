@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+
+import argparse
+import os
+import sys
+import glob
+
+def xyz_to_gjf(xyz_file, gjf_file=None, **kwargs):
+    """
+    将单个XYZ文件转换为Gaussian输入GJF文件
+    """
+    # 检查输入文件是否存在
+    if not os.path.exists(xyz_file):
+        print(f"错误: 找不到文件 {xyz_file}")
+        return False
+    
+    # 如果没有指定输出文件，使用输入文件的基础名
+    if gjf_file is None:
+        gjf_file = os.path.splitext(xyz_file)[0] + '.gjf'
+    
+    # 设置默认参数
+    defaults = {
+        'chk_name': os.path.splitext(gjf_file)[0],
+        'nproc': 24,
+        'mem': '50GB',
+        'task': '#P M062X/def2svp em=gd3 opt freq',
+        'title': '****',
+        'charge': 0,
+        'multiplicity': 1
+    }
+    
+    # 更新默认参数
+    for key, value in kwargs.items():
+        if value is not None:
+            defaults[key] = value
+    
+    # 读取XYZ文件
+    try:
+        with open(xyz_file, 'r') as f:
+            lines = f.readlines()
+    except Exception as e:
+        print(f"读取文件 {xyz_file} 时出错: {e}")
+        return False
+    
+    # 获取坐标（跳过前两行：原子数和注释行）
+    coordinates = lines[2:]
+    
+    # 写入GJF文件
+    try:
+        with open(gjf_file, 'w') as f:
+#            f.write(f'%chk={defaults["chk_name"]}.chk\n')
+            f.write(f'%chk={os.path.basename(defaults["chk_name"])}.chk\n')
+            f.write(f'%nproc={defaults["nproc"]}\n')
+            f.write(f'%mem={defaults["mem"]}\n')
+            f.write(f'{defaults["task"]}\n')
+            f.write('\n')
+            f.write(f'{defaults["title"]}\n')
+            f.write('\n')
+            f.write(f'{defaults["charge"]} {defaults["multiplicity"]}\n')
+            
+            for coord in coordinates:
+                if coord.strip():
+                    f.write(coord)
+            
+            f.write('\n\n')
+        
+        print(f'成功生成: {gjf_file}')
+        return True
+        
+    except Exception as e:
+        print(f"写入文件 {gjf_file} 时出错: {e}")
+        return False
+
+def process_multiple_files(file_list, **kwargs):
+    """
+    处理多个文件
+    """
+    if not file_list:
+        print("没有找到文件需要处理")
+        return
+    
+    print(f"找到 {len(file_list)} 个文件需要处理:")
+    for file in file_list:
+        print(f"  - {file}")
+    
+    success_count = 0
+    for xyz_file in file_list:
+        print(f"\n正在处理: {xyz_file}")
+        if xyz_to_gjf(xyz_file, **kwargs):
+            success_count += 1
+    
+    print(f"\n处理完成! 成功转换 {success_count}/{len(file_list)} 个文件")
+
+def main():
+    parser = argparse.ArgumentParser(description='将XYZ文件转换为Gaussian输入GJF文件，支持批量处理')
+    parser.add_argument('inputs', nargs='+', help='输入XYZ文件(支持多个文件或通配符)')
+    parser.add_argument('-o', '--output', help='输出GJF文件(批量处理时忽略此参数)')
+    parser.add_argument('--chk', help='CHK文件名')
+    parser.add_argument('--nproc', type=int, help='CPU核数')
+    parser.add_argument('--mem', help='内存大小')
+    parser.add_argument('--task', help='计算方法')
+    parser.add_argument('--title', help='标题')
+    parser.add_argument('--charge', type=int, help='电荷')
+    parser.add_argument('--mult', type=int, help='自旋多重度')
+    
+    args = parser.parse_args()
+    
+    # 处理所有输入文件
+    all_files = []
+    for input_arg in args.inputs:
+        # 检查是否是通配符模式
+        if '*' in input_arg or '?' in input_arg:
+            files = glob.glob(input_arg)
+            all_files.extend(files)
+        else:
+            # 单个文件
+            if os.path.exists(input_arg):
+                all_files.append(input_arg)
+            else:
+                print(f"警告: 文件不存在 {input_arg}")
+    
+    # 去重并排序
+    all_files = sorted(set(all_files))
+    
+    if not all_files:
+        print("错误: 没有找到有效的输入文件")
+        sys.exit(1)
+    
+    if len(all_files) == 1:
+        # 单个文件处理模式
+        xyz_to_gjf(
+            xyz_file=all_files[0],
+            gjf_file=args.output,
+            chk_name=args.chk,
+            nproc=args.nproc,
+            mem=args.mem,
+            task=args.task,
+            title=args.title,
+            charge=args.charge,
+            multiplicity=args.mult
+        )
+    else:
+        # 批量处理模式
+        print(f"检测到 {len(all_files)} 个文件，进入批量处理模式...")
+        process_multiple_files(
+            file_list=all_files,
+            gjf_file=args.output,  # 批量处理时忽略单个输出文件名
+            chk_name=args.chk,
+            nproc=args.nproc,
+            mem=args.mem,
+            task=args.task,
+            title=args.title,
+            charge=args.charge,
+            multiplicity=args.mult
+        )
+
+if __name__ == "__main__":
+    main()
